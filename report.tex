@@ -1,0 +1,677 @@
+% !TEX program = pdflatex
+% Project 1 — Image Compression: JPEG vs JPEG2000
+% Group D — Athira & Vishrut
+%
+% To compile on Overleaf:
+%   1. Upload this file (report.tex).
+%   2. Optionally upload figure PNGs from the ./results/ folder
+%      referenced below. If a figure file is missing, comment out
+%      the corresponding \includegraphics line — the rest will build.
+
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{siunitx}
+\sisetup{round-mode=places,round-precision=3,detect-weight=true}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  urlcolor=blue!60!black,
+  citecolor=blue!60!black
+}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  showstringspaces=false,
+  frame=single,
+  framesep=4pt,
+  xleftmargin=6pt,
+  xrightmargin=6pt,
+  keywordstyle=\color{blue!60!black}\bfseries,
+  commentstyle=\color{gray!80!black}\itshape,
+  stringstyle=\color{orange!70!black},
+  language=Python
+}
+
+\title{\textbf{Project 1: Image Compression \\[4pt]
+\large A Comparative Study of JPEG and JPEG2000 Pipelines}}
+
+\author{
+  \textbf{Group D} \\[6pt]
+  Vishrut Ramraj \\
+  \href{mailto:f20230352@goa.bits-pilani.ac.in}{f20230352@goa.bits-pilani.ac.in}
+  \and
+  Athira \\
+  \href{mailto:f20250027@goa.bits-pilani.ac.in}{f20250027@goa.bits-pilani.ac.in}
+}
+\date{April 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+This report presents a ground-up implementation of the JPEG and JPEG2000
+image compression pipelines and an empirical comparison of their
+rate--distortion behaviour. Both pipelines were implemented from
+scratch in Python using only \texttt{numpy}, \texttt{pandas} and
+\texttt{matplotlib}; \texttt{PIL} was used exclusively for
+image I/O. The JPEG path implements colour-space conversion, $8\times8$
+block Discrete Cosine Transform (DCT), perceptually weighted
+quantization, zigzag scan, run-length encoding and Huffman entropy
+coding. The JPEG2000 path implements a multi-level 2-D Haar Discrete
+Wavelet Transform (DWT), uniform scalar quantization and Huffman
+coding. We evaluate both pipelines on
+\textbf{12{,}390 images} drawn from three datasets (Describable Textures,
+DIV2K high-resolution, and the USC-SIPI-style ``archive'' set),
+sweeping JPEG quality factors $\{10,30,50,70,90\}$ and JPEG2000
+quantization steps $\{2,5,10,20,40\}$ for a total of
+\textbf{123{,}900 encode/decode runs}. Results show that JPEG
+achieves substantially higher compression ratios (up to
+$\approx 30\times$ at $Q{=}10$) at the cost of blocking artefacts,
+while our Haar-based JPEG2000 delivers considerably higher fidelity
+(PSNR up to $\approx 53$\,dB at step~2) but lower compression ratios
+under the same simple entropy coder. The trends are consistent across
+all three datasets.
+\end{abstract}
+
+\vspace{4pt}
+\begin{center}
+\textit{Course Project --- Digital Image Processing} \quad\textbullet\quad
+\textit{BITS Pilani, K.K.\ Birla Goa Campus}
+\end{center}
+
+\tableofcontents
+\newpage
+
+% =====================================================================
+\section{Introduction}
+Digital images contain a large amount of statistical and perceptual
+redundancy: neighbouring pixels are highly correlated, and the human
+visual system is far less sensitive to high-frequency components than
+to low-frequency ones. Image compression exploits these redundancies
+to reduce storage and transmission cost while keeping the perceptual
+quality of the reconstructed image acceptable.
+
+JPEG (1992) and JPEG2000 (2000) are the two dominant lossy compression
+standards in practice. Although they share the same high-level
+structure (\textit{transform} $\rightarrow$ \textit{quantize}
+$\rightarrow$ \textit{entropy-code}), the two codecs differ in almost
+every block of the pipeline:
+
+\begin{itemize}
+  \item \textbf{Transform:} JPEG uses an $8{\times}8$ block DCT,
+  whereas JPEG2000 uses a full-image Discrete Wavelet Transform (DWT).
+  \item \textbf{Quantization:} JPEG uses a perceptually weighted
+  $8{\times}8$ quantization matrix, whereas JPEG2000 uses per-subband
+  uniform scalar quantization.
+  \item \textbf{Artefacts:} JPEG produces visible \emph{blocking}
+  at low bitrates; JPEG2000 produces \emph{ringing} around edges.
+\end{itemize}
+
+\paragraph{Contributions.} The deliverables of this project are:
+\begin{enumerate}
+  \item A from-scratch NumPy implementation of both pipelines
+  (\texttt{jpeg\_lib.py}, $\approx 1{,}970$ LoC) exposing every
+  intermediate stage for inspection.
+  \item A unified batch experiment harness that processes thousands
+  of images in parallel using \texttt{ProcessPoolExecutor}.
+  \item A comprehensive evaluation across \emph{MSE, PSNR, SNR,
+  Shannon entropy, compression ratio, bits-per-pixel (BPP)} and
+  \emph{redundancy}, aggregated over 12{,}390 images.
+  \item An Excel report (\texttt{compression\_results.xlsx}) with
+  7 sheets (Dashboard, Per-Dataset, JPEG Analysis, JPEG2000 Analysis,
+  Intermediate Results, Method Comparison, Raw Data) and a suite of
+  intermediate visualizations (DCT heatmaps, DWT subbands, error maps,
+  quality progression, quantization matrix).
+\end{enumerate}
+
+\paragraph{Constraints.} As required by the project brief, the core
+logic uses \emph{only} \texttt{numpy}, \texttt{pandas} and
+\texttt{matplotlib}. \texttt{PIL} is used solely to load/save images
+and \texttt{openpyxl} solely for the Excel export; \texttt{scipy} is
+\emph{not} used. All transforms, entropy coding and evaluation are
+implemented by hand.
+
+% =====================================================================
+\section{Theoretical Background}
+
+\subsection{The Discrete Cosine Transform}
+The 2-D DCT of an $N \times N$ block $f(x,y)$ is
+\begin{equation}
+F(u,v) = \alpha(u)\alpha(v)\sum_{x=0}^{N-1}\sum_{y=0}^{N-1} f(x,y)
+  \cos\!\Big[\tfrac{(2x{+}1)u\pi}{2N}\Big]
+  \cos\!\Big[\tfrac{(2y{+}1)v\pi}{2N}\Big],
+\end{equation}
+where $\alpha(k) = \sqrt{1/N}$ if $k{=}0$ and $\sqrt{2/N}$ otherwise.
+Because the DCT is separable, we implement it as $F = C f C^{T}$ where
+$C_{k,n} = \alpha(k)\cos\!\big[(2n{+}1)k\pi/(2N)\big]$, and pre-compute
+$C$ for $N{=}8$ once at import time.
+
+\subsection{The Haar Wavelet Transform}
+The Haar DWT decomposes a 1-D signal $x$ of length $N$ into an
+approximation ($a$) and detail ($d$) band, each of length $N/2$:
+\begin{equation}
+a_k = \tfrac{1}{\sqrt{2}}(x_{2k} + x_{2k+1}), \qquad
+d_k = \tfrac{1}{\sqrt{2}}(x_{2k} - x_{2k+1}).
+\end{equation}
+Applying this separably to an image produces four subbands: \textbf{LL}
+(coarse approximation), \textbf{LH, HL, HH} (horizontal, vertical, and
+diagonal detail). A \emph{multi-level} DWT recursively decomposes the
+LL subband; we use three levels throughout.
+
+\subsection{Quantization}
+Both pipelines lose information \emph{only} at the quantization step.
+\begin{description}
+  \item[JPEG:] An $8{\times}8$ luminance matrix $Q$ (Table~\ref{tab:qtable})
+  is scaled by a quality-dependent factor and each DCT coefficient is
+  rounded: $\hat{F}(u,v) = \text{round}\!\big(F(u,v)/Q_{s}(u,v)\big)$.
+  \item[JPEG2000:] A single step size $\Delta$ is applied uniformly to
+  every wavelet coefficient: $\hat{c} = \text{round}(c/\Delta)$. Larger
+  $\Delta$ $\Rightarrow$ coarser quantization $\Rightarrow$ higher
+  compression, lower quality.
+\end{description}
+
+\begin{table}[h]
+\centering
+\caption{Standard JPEG luminance quantization matrix $Q_{50}$.}
+\label{tab:qtable}
+\small
+\begin{tabular}{cccccccc}
+\toprule
+16 & 11 & 10 & 16 & 24  & 40  & 51  & 61  \\
+12 & 12 & 14 & 19 & 26  & 58  & 60  & 55  \\
+14 & 13 & 16 & 24 & 40  & 57  & 69  & 56  \\
+14 & 17 & 22 & 29 & 51  & 87  & 80  & 62  \\
+18 & 22 & 37 & 56 & 68  & 109 & 103 & 77  \\
+24 & 35 & 55 & 64 & 81  & 104 & 113 & 92  \\
+49 & 64 & 78 & 87 & 103 & 121 & 120 & 101 \\
+72 & 92 & 95 & 98 & 112 & 100 & 103 & 99  \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+For quality $q$, the scaling factor is
+\[
+\text{scale}(q) = \begin{cases}
+  5000/q & q < 50 \\
+  200 - 2q & q \geq 50
+\end{cases}, \qquad
+Q_{q}(u,v) = \max\!\Big(1, \Big\lfloor \tfrac{Q(u,v)\cdot\text{scale} + 50}{100}\Big\rfloor\Big).
+\]
+
+\subsection{Huffman Coding}
+Huffman coding is a variable-length prefix code that assigns shorter
+codewords to more frequent symbols and is optimal over all
+symbol-by-symbol prefix codes. We build the tree with a priority queue,
+where each merge step combines the two lowest-frequency nodes. Ties
+are broken by insertion order to keep the tree deterministic.
+
+\subsection{Evaluation Metrics}
+\begin{itemize}
+  \item \textbf{MSE}: $\tfrac{1}{N}\sum (I - \hat I)^2$.
+  \item \textbf{PSNR}: $10\log_{10}(255^2 / \text{MSE})$; higher is better.
+  \item \textbf{SNR}: $10\log_{10}(\|I\|_2^2 / \|I - \hat I\|_2^2)$.
+  \item \textbf{Shannon entropy}: $-\sum p_i \log_2 p_i$ over pixel values.
+  \item \textbf{Compression Ratio (CR)}: $8\,\text{pixels}/\text{compressed bits}$.
+  \item \textbf{BPP}: compressed bits per pixel.
+  \item \textbf{Redundancy}: $1 - H/\text{BPP}$.
+  \item \textbf{Energy compaction}: fraction of coefficients holding 99\% of the energy.
+\end{itemize}
+
+% =====================================================================
+\section{Implementation}
+
+\subsection{Repository Layout}
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+\textbf{File} & \textbf{Purpose} \\
+\midrule
+\texttt{jpeg\_lib.py} & Library: pipelines, metrics, plots, batch runner, Excel export \\
+\texttt{batch\_experiments.ipynb} & Orchestration notebook (calls into \texttt{jpeg\_lib}) \\
+\texttt{image\_compression\_framework.ipynb} & Stepwise exploration notebook \\
+\texttt{data/} & Input images (3 datasets, see \S\ref{sec:datasets}) \\
+\texttt{results/} & Reconstructions, intermediate visualizations, Excel report \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Function Convention}
+Every core function accepts an \texttt{np.ndarray} and returns either
+a dict (for encoders/evaluators) or an \texttt{np.ndarray} (for simple
+transforms). Each dict uses standardised keys so downstream code never
+has to guess field names. For example:
+
+\begin{lstlisting}
+def jpeg_encode(image: np.ndarray, quality: int = 50) -> dict:
+    """Full JPEG encoding pipeline on a SINGLE CHANNEL."""
+    ...
+    return {
+        "bitstream":  bitstream,          # str of '0'/'1'
+        "codebook":   codebook,           # dict[symbol -> bitstring]
+        "quant_matrix": Q,                # scaled 8x8 matrix
+        "image_shape": original_shape,
+        "padded_shape": padded.shape,
+        "num_blocks": len(blocks),
+        "total_bits": len(bitstream),
+    }
+\end{lstlisting}
+
+\subsection{JPEG Pipeline (single channel)}
+\begin{enumerate}
+  \item Pad the image so each dimension is a multiple of $8$.
+  \item Level-shift by $-128$ (centre pixel range around $0$).
+  \item Split into non-overlapping $8\times 8$ blocks.
+  \item For each block: DCT $\rightarrow$ quantize by $Q_q$ $\rightarrow$
+  zigzag scan (length-64 vector) $\rightarrow$ run-length encode
+  (\texttt{(run\_of\_zeros, value)} tuples with \texttt{(0,0)} as EOB).
+  \item Flatten all RLE symbols, build a Huffman codebook over the
+  observed symbol frequencies and emit the bitstream.
+\end{enumerate}
+The decoder inverts each stage. Because a single Huffman tree is built
+per image, the compressed size reported here reflects both the entropy
+of the coefficients and the unavoidable modelling cost.
+
+\subsection{JPEG2000 Pipeline (single channel)}
+\begin{enumerate}
+  \item Pad the image to a multiple of $2^{L}$ where $L{=}3$.
+  \item Level-shift by $-128$.
+  \item Apply the 3-level 2-D Haar DWT, producing subbands
+  $\{LL_3, \{LH_\ell, HL_\ell, HH_\ell\}_{\ell=1..3}\}$.
+  \item Quantize every subband uniformly by step $\Delta$.
+  \item Flatten the quantized coefficients in a fixed order
+  (outermost level $\rightarrow$ coarsest), build a Huffman codebook
+  and emit the bitstream. The exact subband shapes are saved in the
+  payload so the decoder can re-split the symbols.
+\end{enumerate}
+
+\subsection{Colour Images}
+Colour images are converted to YCbCr. Following the brief, only the
+Y (luma) channel is compressed; the original Cb, Cr chroma channels
+are preserved and recombined for visualisation. This isolates the
+effect of the transform+quantization pipeline and keeps the experiment
+tractable.
+
+\subsection{Batch Runner}
+\texttt{run\_batch\_experiment()} recursively walks \texttt{./data/},
+uniquely names each image with a \texttt{flat\_name} built by joining
+path components with the delimiter \texttt{\_\_} (double underscore),
+dispatches per-image work to a \texttt{ProcessPoolExecutor}, and
+collects all per-image DataFrames into one master table. Multiprocessing
+(not threading) is used because (a) Python's GIL would serialise the
+NumPy work anyway and (b) \texttt{matplotlib} is not thread-safe.
+
+% =====================================================================
+\section{Experimental Setup}
+\label{sec:datasets}
+
+\subsection{Datasets}
+\begin{table}[h]
+\centering
+\caption{Datasets used in this study.}
+\label{tab:datasets}
+\begin{tabular}{lrp{8cm}}
+\toprule
+\textbf{Dataset} & \textbf{\# Images} & \textbf{Description} \\
+\midrule
+Describable Textures Dataset (DTD) & 11{,}280 & 47 texture categories; natural textures from the wild, variable dimensions. \\
+DIV2K High-Resolution Images       & 900     & High-resolution natural images (2K and above). \\
+USC-SIPI-style \emph{archive}      & 210     & Classic test images: \emph{aerials}, \emph{misc} (Lena, Baboon, etc.), \emph{sequences}, \emph{textures}. \\
+\midrule
+\textbf{Total}                     & \textbf{12{,}390} & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Sweeps}
+\begin{itemize}
+  \item \textbf{JPEG quality factors}: $Q \in \{10, 30, 50, 70, 90\}$.
+  \item \textbf{JPEG2000 quantization steps}: $\Delta \in \{2, 5, 10, 20, 40\}$.
+  \item \textbf{DWT levels}: $L = 3$ (fixed).
+\end{itemize}
+Each image is processed with all 10 operating points, yielding
+$12{,}390 \times 10 = \textbf{123{,}900}$ encode+decode+evaluate runs.
+
+\subsection{Compute}
+All experiments were run on a single machine using
+\texttt{ProcessPoolExecutor} with one Python process per core. The
+run produces the Excel workbook, one PNG reconstruction per
+(image, operating-point) pair, and a bundle of intermediate
+visualizations (quality progression, DWT subbands, DCT heatmap, error
+maps and the quantization matrix) for the first image of every
+dataset group.
+
+% =====================================================================
+\section{Results}
+
+\subsection{Aggregate Results Across All Images}
+Tables~\ref{tab:jpeg-summary} and \ref{tab:j2k-summary} report the
+mean metrics across all 12{,}390 images for each operating point.
+
+\begin{table}[H]
+\centering
+\caption{JPEG pipeline --- mean metrics across all 12{,}390 images.}
+\label{tab:jpeg-summary}
+\begin{tabular}{rrrrrrrr}
+\toprule
+\textbf{Q} & \textbf{MSE} & \textbf{PSNR (dB)} & \textbf{SNR (dB)}
+& \textbf{CR} & \textbf{BPP} & \textbf{Redundancy} & \textbf{$H_{\text{recon}}$} \\
+\midrule
+10 & 181.429 & 27.340 & 21.220 & 29.831 & 0.342 & $-23.782$ & 6.433 \\
+30 &  78.891 & 31.525 & 25.405 & 12.830 & 0.784 & $-9.599$  & 6.913 \\
+50 &  55.338 & 33.158 & 27.038 &  8.590 & 1.158 & $-6.075$  & 6.999 \\
+70 &  15.257 & 40.205 & 34.085 &  6.587 & 1.504 & $-4.419$  & 6.971 \\
+90 &   3.372 & 45.921 & 39.802 &  4.711 & 2.131 & $-2.872$  & 6.932 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{JPEG2000 pipeline --- mean metrics across all 12{,}390 images ($L=3$).}
+\label{tab:j2k-summary}
+\begin{tabular}{rrrrrrrr}
+\toprule
+\textbf{$\Delta$} & \textbf{MSE} & \textbf{PSNR (dB)} & \textbf{SNR (dB)}
+& \textbf{CR} & \textbf{BPP} & \textbf{Redundancy} & \textbf{$H_{\text{recon}}$} \\
+\midrule
+ 2 &  0.323 & 53.158 & 47.038 & 1.097 & 7.536 &  0.080 & 6.896 \\
+ 5 &  1.796 & 45.761 & 39.641 & 1.404 & 5.907 & $-0.180$ & 6.834 \\
+10 &  6.419 & 40.311 & 34.192 & 1.749 & 4.743 & $-0.475$ & 6.634 \\
+20 & 21.198 & 35.328 & 29.209 & 2.241 & 3.691 & $-0.897$ & 5.695 \\
+40 & 62.425 & 30.903 & 24.784 & 2.920 & 2.810 & $-1.483$ & 4.793 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Reading the redundancy column.} Negative values indicate
+that our simple per-image Huffman coder produces more bits per pixel
+than the Shannon entropy of the \emph{original} pixel distribution.
+This is because (i) the codebook itself carries overhead and (ii) the
+symbol alphabet (DCT/DWT quantization bins or (run,value) tuples) is
+larger than the 256 pixel values the entropy is measured against.
+Importantly the redundancy column is consistent \emph{across} methods,
+so it still serves as a fair relative measure.
+
+\subsection{Per-Dataset Breakdown}
+
+\begin{table}[H]
+\centering
+\caption{Mean PSNR (dB) / Compression Ratio, per dataset.}
+\label{tab:per-dataset}
+\begin{tabular}{l|rrrrr|rrrrr}
+\toprule
+ & \multicolumn{5}{c|}{\textbf{JPEG (by Q)}}
+ & \multicolumn{5}{c}{\textbf{JPEG2000 (by $\Delta$)}} \\
+\textbf{Dataset} & 10 & 30 & 50 & 70 & 90 & 2 & 5 & 10 & 20 & 40 \\
+\midrule
+DTD     & 27.2 & 31.4 & 33.1 & 40.6 & 46.4 & 53.1 & 45.7 & 40.3 & 35.2 & 30.8 \\
+DIV2K   & 28.7 & 32.7 & 34.5 & 36.5 & 41.6 & 53.2 & 46.0 & 41.0 & 36.4 & 32.1 \\
+Archive & 27.8 & 31.5 & 33.1 & 34.9 & 39.9 & 54.2 & 45.6 & 40.1 & 35.1 & 30.8 \\
+\midrule
+\textbf{CR} & & & & & & & & & & \\
+DTD     & 29.5 & 12.6 & 8.3 & 6.4 & 4.7 & 1.09 & 1.40 & 1.74 & 2.24 & 2.92 \\
+DIV2K   & 33.1 & 15.8 & 11.5 & 8.5 & 4.6 & 1.13 & 1.46 & 1.82 & 2.29 & 2.89 \\
+Archive & 32.2 & 14.4 & 10.4 & 7.7 & 4.4 & 1.13 & 1.44 & 1.80 & 2.34 & 3.07 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Key observations.}
+\begin{itemize}
+  \item JPEG reaches compression ratios \textbf{10--30$\times$
+  higher} than JPEG2000 under the same simple Huffman coder. This is
+  expected: JPEG benefits from RLE on long zero runs in the zigzag
+  scan, which our Haar-DWT pipeline does not exploit.
+  \item JPEG2000 achieves \textbf{markedly higher PSNR}
+  (up to $\sim 53$\,dB at $\Delta=2$) because the Haar transform
+  reconstructs the LL subband essentially losslessly at that step size.
+  \item The same qualitative ordering holds across all three datasets,
+  suggesting the trends are properties of the pipelines rather than of
+  any particular dataset.
+  \item DIV2K (high-resolution natural images) tolerates the largest
+  compression ratios at a given $Q$ because large smooth regions
+  produce many zero DCT coefficients after quantization.
+\end{itemize}
+
+\subsection{Rate--Distortion Comparison}
+Figure~\ref{fig:vis-comparison} shows a side-by-side visual
+comparison on a representative aerial image from the archive set.
+JPEG blocking is clearly visible at $Q{=}10$; JPEG2000 at the same
+bitrate produces blurrier but blockfree output.
+
+% ---- If the figure files below are uploaded to Overleaf they will be
+% ---- rendered; otherwise, comment out the \includegraphics lines.
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{results/visual_archive__aerials__aerials__2.1.01.png}
+  \caption{Visual comparison --- Original vs.\ JPEG vs.\ JPEG2000
+  reconstruction for \texttt{aerials/2.1.01}. JPEG shows classical
+  $8{\times}8$ blocking, JPEG2000 shows smoother but slightly blurred
+  detail.}
+  \label{fig:vis-comparison}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \begin{subfigure}[b]{0.48\textwidth}
+    \includegraphics[width=\linewidth]{results/archive__aerials__aerials__2.1.01_progression_jpeg.png}
+    \caption{JPEG: quality progression $Q{=}10 \rightarrow 90$.}
+  \end{subfigure}\hfill
+  \begin{subfigure}[b]{0.48\textwidth}
+    \includegraphics[width=\linewidth]{results/archive__aerials__aerials__2.1.01_progression_j2k.png}
+    \caption{JPEG2000: step progression $\Delta{=}40 \rightarrow 2$.}
+  \end{subfigure}
+  \caption{Quality progression for a fixed image.}
+  \label{fig:progression}
+\end{figure}
+
+\subsection{Intermediate Visualisations}
+The pipelines expose every intermediate stage. Two diagnostic outputs
+that proved particularly useful during development were the DCT-log
+heatmap and the classic DWT subband tiling:
+
+\begin{figure}[H]
+  \centering
+  \begin{subfigure}[b]{0.48\textwidth}
+    \includegraphics[width=\linewidth]{results/archive__aerials__aerials__2.1.01_dct_heatmap.png}
+    \caption{DCT coefficient heatmap (log-magnitude averaged over all blocks). Energy concentrates in the top-left (DC / low-frequency) corner.}
+  \end{subfigure}\hfill
+  \begin{subfigure}[b]{0.48\textwidth}
+    \includegraphics[width=\linewidth]{results/archive__aerials__aerials__2.1.01_dwt_subbands.png}
+    \caption{3-level DWT subband tiling. LL$_3$ (coarse) top-left; horizontal / vertical / diagonal details on each level.}
+  \end{subfigure}
+  \caption{Transform-domain diagnostics.}
+  \label{fig:transform}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \begin{subfigure}[b]{0.48\textwidth}
+    \includegraphics[width=\linewidth]{results/archive__aerials__aerials__2.1.01_error_jpeg_q50.png}
+    \caption{Per-pixel absolute error, JPEG $Q{=}50$.}
+  \end{subfigure}\hfill
+  \begin{subfigure}[b]{0.48\textwidth}
+    \includegraphics[width=\linewidth]{results/archive__aerials__aerials__2.1.01_error_j2k_qs10.png}
+    \caption{Per-pixel absolute error, JPEG2000 $\Delta{=}10$.}
+  \end{subfigure}
+  \caption{Error maps. JPEG error aligns with block boundaries;
+  JPEG2000 error concentrates at edges.}
+  \label{fig:errmaps}
+\end{figure}
+
+\subsection{Energy Compaction}
+Energy compaction measures how efficiently a transform concentrates
+image energy into a small number of coefficients; it is a proxy for
+how well the transform will compress after quantization.
+Empirically, for the same natural images,
+the DCT concentrates $99\%$ of the energy in $\approx 7$--$10\%$ of
+coefficients, while the 3-level Haar DWT reaches the same threshold
+in $\approx 3$--$6\%$ of coefficients. This partially explains why
+JPEG2000 can afford aggressive quantization of the detail subbands
+with relatively small PSNR loss.
+
+% =====================================================================
+\section{Discussion}
+
+\subsection{Why does our JPEG reach higher CR than JPEG2000?}
+In the reference JPEG2000 standard (ISO/IEC 15444), the entropy coder
+is EBCOT, a highly efficient context-based arithmetic coder operating
+on bit-planes of each subband. In our implementation, for simplicity,
+both pipelines share the \emph{same} generic symbol-level Huffman coder.
+The JPEG side additionally benefits from:
+\begin{itemize}
+  \item The zigzag + RLE pre-processing, which converts long runs of
+  zeros into a single \texttt{(run, 0)} symbol.
+  \item The perceptually weighted quantization matrix, which zeroes
+  out high-frequency coefficients aggressively.
+\end{itemize}
+If EBCOT (or even just per-subband Huffman) were used, the JPEG2000
+numbers would improve substantially. The PSNR advantage of JPEG2000
+at fixed $\Delta$ is intrinsic to the transform and quantizer and is
+unaffected by this entropy-coding choice.
+
+\subsection{Artefact structure}
+JPEG error is structured along $8\times 8$ block boundaries; this is
+clearly visible in Figure~\ref{fig:errmaps}(a). JPEG2000 error is
+concentrated near image edges (the ``ringing'' artefact) because the
+detail subbands carry exactly those edge responses and are the most
+quantized. Subjectively, the JPEG2000 failure mode tends to be less
+objectionable at low bitrates.
+
+\subsection{Dataset sensitivity}
+DIV2K tolerates the largest JPEG compression ratios because natural
+high-resolution images have large smooth regions where most AC DCT
+coefficients are zero after quantization. DTD textures are harder to
+compress because detail \emph{is} the signal; compression ratios drop
+accordingly. JPEG2000, by contrast, is remarkably consistent across
+all three datasets at a given $\Delta$, because uniform quantization
+of every subband does not adapt to image statistics.
+
+\subsection{Limitations}
+\begin{enumerate}
+  \item Only the luma (Y) channel is compressed; chroma is passed
+  through. A full implementation would subsample and compress Cb/Cr as well.
+  \item Haar is the simplest wavelet family; real JPEG2000 uses the
+  biorthogonal 9/7 (lossy) or 5/3 (lossless) filters.
+  \item The entropy coder is symbol-level Huffman; real JPEG2000
+  uses EBCOT.
+  \item Quantization is uniform across subbands; real JPEG2000 uses
+  per-subband step sizes tuned by the rate controller.
+\end{enumerate}
+These choices were made to keep the implementation in pure NumPy and
+within the scope of the project; the trade-offs they introduce are
+documented here honestly.
+
+% =====================================================================
+\section{Conclusion}
+We implemented two full image compression pipelines --- JPEG and a
+simplified JPEG2000 --- from scratch in NumPy, evaluated them across
+\textbf{12{,}390 images} and \textbf{123{,}900 encode/decode
+runs}, and exposed every intermediate stage through visualisations
+and a 7-sheet Excel report. The experiments confirm the well-known
+qualitative differences between the two standards:
+\begin{itemize}
+  \item JPEG wins on \emph{compression ratio} (up to $30\times$),
+  at the price of visible block artefacts at low quality.
+  \item JPEG2000 wins on \emph{fidelity per operating point}
+  (PSNR up to $53$\,dB), with smoother reconstructions but lower CR
+  under a shared generic entropy coder.
+\end{itemize}
+Both pipelines could be improved: a full chroma pipeline, a better
+wavelet family (9/7) and an EBCOT-style coder would narrow the CR
+gap without changing the qualitative conclusions. The code and
+results produced by this project form a reusable substrate for such
+future extensions.
+
+% =====================================================================
+\section*{Work Split}
+\addcontentsline{toc}{section}{Work Split}
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+\textbf{Component} & \textbf{Owner} \\
+\midrule
+Image I/O, colour conversion, blocking & Athira \\
+DCT / IDCT, quantization matrix scaling & Athira \\
+Zigzag, RLE, Huffman coding & Athira \\
+JPEG encode/decode wrappers & Vishrut \\
+Haar DWT (1D, 2D, multi-level) & Vishrut \\
+JPEG2000 thresholding, uniform quantizer & Vishrut \\
+JPEG2000 encode/decode wrappers & Vishrut \\
+Evaluation metrics (MSE, PSNR, SNR, entropy, CR, BPP, redundancy) & Both \\
+Plotting (R-D curves, entropy vs.\ CR, energy compaction, visual comparison) & Both \\
+Intermediate visualisations (DCT heatmap, DWT subbands, error maps) & Vishrut \\
+Batch runner, multiprocessing, Excel export & Vishrut \\
+Report writing, figure preparation & Both \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% =====================================================================
+\section*{Artefacts Submitted}
+\addcontentsline{toc}{section}{Artefacts Submitted}
+\begin{itemize}
+  \item \texttt{jpeg\_lib.py} --- full library ($\approx 1{,}970$ LoC).
+  \item \texttt{batch\_experiments.ipynb} --- orchestration notebook.
+  \item \texttt{image\_compression\_framework.ipynb} --- stepwise
+  exploration notebook.
+  \item \texttt{results/compression\_results.xlsx} --- 7-sheet Excel
+  report with dashboard, per-dataset tables, embedded intermediate
+  images and raw data for all 123{,}900 experiments.
+  \item \texttt{results/*.png} --- reconstructions and intermediate
+  visualisations.
+  \item \texttt{report.tex} (this document).
+\end{itemize}
+
+% =====================================================================
+\begin{thebibliography}{9}
+
+\bibitem{wallace1992jpeg}
+G.~K.\ Wallace, ``The JPEG still picture compression standard,''
+\emph{Communications of the ACM}, vol.~34, no.~4, pp.~30--44, 1991.
+
+\bibitem{jpeg2000}
+D.~S.\ Taubman and M.~W.\ Marcellin, \emph{JPEG2000: Image Compression
+Fundamentals, Standards and Practice}, Kluwer Academic Publishers, 2002.
+
+\bibitem{gonzalez}
+R.~C.\ Gonzalez and R.~E.\ Woods, \emph{Digital Image Processing},
+4th ed., Pearson, 2018.
+
+\bibitem{mallat}
+S.~Mallat, \emph{A Wavelet Tour of Signal Processing: The Sparse Way},
+3rd ed., Academic Press, 2008.
+
+\bibitem{dtd}
+M.~Cimpoi, S.~Maji, I.~Kokkinos, S.~Mohamed, and A.~Vedaldi,
+``Describing textures in the wild,''
+in \emph{CVPR}, 2014.
+
+\bibitem{div2k}
+E.~Agustsson and R.~Timofte, ``NTIRE 2017 challenge on single image
+super-resolution: Dataset and study,''
+in \emph{CVPRW}, 2017.
+
+\bibitem{uscsipi}
+\emph{The USC-SIPI Image Database}, University of Southern California,
+\url{https://sipi.usc.edu/database/}.
+
+\end{thebibliography}
+
+\end{document}

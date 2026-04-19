@@ -22,9 +22,12 @@ Original file is located at
 
 import numpy as np
 import pandas as pd
+import matplotlib
+matplotlib.use('Agg')  # Non-interactive backend for safe multiprocessing
 import matplotlib.pyplot as plt
 from PIL import Image
 import os
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
 # Global config
 BLOCK_SIZE = 8 # for JPEG DCT blocks
@@ -969,6 +972,200 @@ def plot_visual_comparison(original: np.ndarray, jpeg_recon: np.ndarray, j2k_rec
         plt.show()
     plt.close(fig)
 
+"""### 6.1 Intermediate Pipeline Visualizations"""
+
+
+def visualize_dwt_subbands(coeff_list: list, title: str = '', save_path: str = None, show: bool = True):
+    """
+    Render the classic 2D wavelet tiling layout from multilevel DWT output.
+    Assembles LL/LH/HL/HH subbands into a single image with the standard layout.
+    """
+    # Start from coarsest level and build outward
+    n_levels = len(coeff_list)
+    # The coarsest LL is the starting point
+    ll = coeff_list[-1]['LL']
+
+    # Normalize a subband for display
+    def _norm(arr):
+        mn, mx = arr.min(), arr.max()
+        if mx - mn < 1e-10:
+            return np.zeros_like(arr)
+        return (arr - mn) / (mx - mn) * 255
+
+    # Build from coarsest to finest
+    current = _norm(ll)
+    for level in range(n_levels - 1, -1, -1):
+        coeffs = coeff_list[level]
+        lh = _norm(coeffs['LH'])
+        hl = _norm(coeffs['HL'])
+        hh = _norm(coeffs['HH'])
+
+        h, w = current.shape
+        # Assemble: [current, HL] on top, [LH, HH] on bottom
+        top = np.hstack([current, hl])
+        bottom = np.hstack([lh, hh])
+        current = np.vstack([top, bottom])
+
+    fig, ax = plt.subplots(figsize=(8, 8))
+    ax.imshow(current, cmap='gray', vmin=0, vmax=255)
+    ax.set_title(f'DWT Subband Decomposition ({n_levels} levels)' + (f' - {title}' if title else ''))
+    ax.axis('off')
+
+    # Draw grid lines between subbands
+    h, w = current.shape
+    for level in range(n_levels):
+        div = 2 ** (level + 1)
+        ax.axhline(y=h / div - 0.5, color='red', linewidth=0.8, alpha=0.7)
+        ax.axvline(x=w / div - 0.5, color='red', linewidth=0.8, alpha=0.7)
+
+    plt.tight_layout()
+    if save_path:
+        plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    if show:
+        plt.show()
+    plt.close(fig)
+
+
+def visualize_dct_heatmap(image: np.ndarray, quality: int = 50, save_path: str = None, show: bool = True):
+    """
+    Show 3 panels for a sample 8x8 block from center of image:
+    Original block | DCT coefficients (log magnitude) | Quantized coefficients.
+    """
+    h, w = image.shape
+    # Pick a block near the center
+    cy, cx = (h // 2 // 8) * 8, (w // 2 // 8) * 8
+    block = image[cy:cy+8, cx:cx+8] - 128.0
+
+    dct_block = dct2(block)
+    Q = get_quant_matrix(quality)
+    quant_block = quantize(dct_block, Q)
+
+    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+
+    # Original block
+    axes[0].imshow(block + 128, cmap='gray', vmin=0, vmax=255)
+    axes[0].set_title('Original Block (8x8)')
+    for i in range(8):
+        for j in range(8):
+            axes[0].text(j, i, f'{block[i,j]+128:.0f}', ha='center', va='center', fontsize=6, color='red')
+
+    # DCT coefficients (log magnitude)
+    log_dct = np.log1p(np.abs(dct_block))
+    im = axes[1].imshow(log_dct, cmap='coolwarm')
+    axes[1].set_title('DCT Coefficients (log magnitude)')
+    for i in range(8):
+        for j in range(8):
+            axes[1].text(j, i, f'{dct_block[i,j]:.0f}', ha='center', va='center', fontsize=6)
+    plt.colorbar(im, ax=axes[1], shrink=0.8)
+
+    # Quantized coefficients
+    im2 = axes[2].imshow(quant_block, cmap='coolwarm')
+    axes[2].set_title(f'Quantized (Q={quality})')
+    for i in range(8):
+        for j in range(8):
+            axes[2].text(j, i, f'{quant_block[i,j]:.0f}', ha='center', va='center', fontsize=6)
+    plt.colorbar(im2, ax=axes[2], shrink=0.8)
+
+    for ax in axes:
+        ax.set_xticks(range(8))
+        ax.set_yticks(range(8))
+
+    fig.suptitle('JPEG DCT Analysis', fontsize=14)
+    plt.tight_layout()
+    if save_path:
+        plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    if show:
+        plt.show()
+    plt.close(fig)
+
+
+def visualize_error_map(original: np.ndarray, reconstructed: np.ndarray, title: str = '',
+                        save_path: str = None, show: bool = True):
+    """
+    Show 3 panels: Original | Reconstructed | Error Map with colorbar.
+    Annotates MSE and PSNR on the error map.
+    """
+    error = np.abs(original - reconstructed)
+    mse = compute_mse(original, reconstructed)
+    psnr = compute_psnr(original, reconstructed)
+
+    fig, axes = plt.subplots(1, 3, figsize=(16, 5))
+
+    axes[0].imshow(original, cmap='gray', vmin=0, vmax=255)
+    axes[0].set_title('Original')
+    axes[0].axis('off')
+
+    axes[1].imshow(reconstructed, cmap='gray', vmin=0, vmax=255)
+    axes[1].set_title('Reconstructed')
+    axes[1].axis('off')
+
+    im = axes[2].imshow(error, cmap='hot', vmin=0, vmax=max(error.max(), 1))
+    axes[2].set_title(f'Error Map\nMSE={mse:.2f}  PSNR={psnr:.2f} dB')
+    axes[2].axis('off')
+    plt.colorbar(im, ax=axes[2], shrink=0.8, label='|Error|')
+
+    fig.suptitle(title, fontsize=14)
+    plt.tight_layout()
+    if save_path:
+        plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    if show:
+        plt.show()
+    plt.close(fig)
+
+
+def visualize_quality_progression(image: np.ndarray, decoded_images: dict, method: str,
+                                  save_path: str = None, show: bool = True):
+    """
+    Show the same image at all quality/step levels side by side.
+    decoded_images: dict mapping quality/step value -> (decoded_array, psnr).
+    """
+    params = sorted(decoded_images.keys())
+    n = len(params)
+    fig, axes = plt.subplots(1, n, figsize=(4 * n, 5))
+    if n == 1:
+        axes = [axes]
+
+    param_label = 'Quality' if method == 'JPEG' else 'Quant Step'
+    for ax, p in zip(axes, params):
+        decoded, psnr_val = decoded_images[p]
+        ax.imshow(decoded, cmap='gray', vmin=0, vmax=255)
+        ax.set_title(f'{param_label}={p}\nPSNR={psnr_val:.1f} dB', fontsize=10)
+        ax.axis('off')
+
+    fig.suptitle(f'{method} Quality Progression', fontsize=14)
+    plt.tight_layout()
+    if save_path:
+        plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    if show:
+        plt.show()
+    plt.close(fig)
+
+
+def visualize_quant_matrix(quality: int = 50, save_path: str = None, show: bool = True):
+    """
+    Show the JPEG quantization matrix as an annotated heatmap.
+    """
+    Q = get_quant_matrix(quality)
+    fig, ax = plt.subplots(figsize=(7, 6))
+    im = ax.imshow(Q, cmap='YlOrRd')
+    ax.set_title(f'JPEG Quantization Matrix (Quality={quality})', fontsize=13)
+    for i in range(8):
+        for j in range(8):
+            ax.text(j, i, f'{Q[i,j]:.0f}', ha='center', va='center', fontsize=9,
+                    color='white' if Q[i,j] > Q.max()*0.6 else 'black')
+    ax.set_xticks(range(8))
+    ax.set_yticks(range(8))
+    ax.set_xlabel('Column')
+    ax.set_ylabel('Row')
+    plt.colorbar(im, ax=ax, shrink=0.8, label='Quantization Step')
+    plt.tight_layout()
+    if save_path:
+        plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    if show:
+        plt.show()
+    plt.close(fig)
+
+
 """---
 ## 7 · Batch Processing Utilities
 """
@@ -1024,22 +1221,32 @@ def scan_images(data_dir: str, extensions: tuple = IMAGE_EXTENSIONS) -> list:
     return results
 
 
-def save_reconstructed_image(channel: np.ndarray, save_path: str):
+def save_reconstructed_image(channel: np.ndarray, save_path: str, ycbcr_img: np.ndarray = None):
     """
-    Clip channel to [0, 255], cast to uint8, and save as an image file.
+    Save a reconstructed image. If ycbcr_img is provided (original YCbCr),
+    replace its Y channel with the reconstructed one and convert to RGB for color output.
+    Otherwise save as grayscale.
     """
-    clipped = np.clip(channel, 0, 255).astype(np.uint8)
-    Image.fromarray(clipped, mode='L').save(save_path)
+    if ycbcr_img is not None:
+        recon_ycbcr = ycbcr_img.copy()
+        recon_ycbcr[:, :, 0] = np.clip(channel, 0, 255)
+        rgb = ycbcr_to_rgb(recon_ycbcr)
+        clipped = np.clip(rgb, 0, 255).astype(np.uint8)
+        Image.fromarray(clipped, mode='RGB').save(save_path)
+    else:
+        clipped = np.clip(channel, 0, 255).astype(np.uint8)
+        Image.fromarray(clipped, mode='L').save(save_path)
 
 
 def process_single_image(image_info: dict, results_dir: str,
                          quality_factors: list = QUALITY_FACTORS,
                          quant_steps: list = None,
                          wavelet_levels: int = 3,
-                         save_reconstructed: bool = True) -> pd.DataFrame:
+                         save_reconstructed: bool = True,
+                         save_intermediates: bool = True) -> pd.DataFrame:
     """
     Run JPEG and JPEG2000 experiments on a single image.
-    Optionally saves reconstructed images to results_dir.
+    Optionally saves reconstructed images and intermediate visualizations.
 
     Returns: combined DataFrame with image/dataset metadata columns.
     """
@@ -1048,13 +1255,19 @@ def process_single_image(image_info: dict, results_dir: str,
 
     os.makedirs(results_dir, exist_ok=True)
     img = load_image(image_info['path'])
-    if img.ndim == 3:
-        img_gray = rgb_to_ycbcr(img)[:, :, 0]
+    is_color = img.ndim == 3
+    if is_color:
+        img_ycbcr = rgb_to_ycbcr(img)
+        img_gray = img_ycbcr[:, :, 0]
     else:
+        img_ycbcr = None
         img_gray = img
 
-    # --- JPEG experiments ---
+    flat = image_info['flat_name']
+
+    # --- JPEG experiments (collect decoded images for progression) ---
     jpeg_rows = []
+    jpeg_decoded = {}  # quality -> (decoded, psnr)
     for q in quality_factors:
         encoded = jpeg_encode(img_gray, quality=q)
         decoded = jpeg_decode(encoded)
@@ -1062,13 +1275,14 @@ def process_single_image(image_info: dict, results_dir: str,
         metrics['quality'] = q
         metrics['method'] = 'JPEG'
         jpeg_rows.append(metrics)
+        jpeg_decoded[q] = (decoded, metrics['psnr'])
 
         if save_reconstructed:
-            save_path = os.path.join(results_dir, f"{image_info['flat_name']}_jpeg_q{q}.png")
-            save_reconstructed_image(decoded, save_path)
+            save_reconstructed_image(decoded, os.path.join(results_dir, f"{flat}_jpeg_q{q}.png"), ycbcr_img=img_ycbcr)
 
-    # --- JPEG2000 experiments ---
+    # --- JPEG2000 experiments (collect decoded images for progression) ---
     j2k_rows = []
+    j2k_decoded = {}  # step -> (decoded, psnr)
     for step in quant_steps:
         encoded = jpeg2000_encode(img_gray, levels=wavelet_levels, quant_step=step)
         decoded = jpeg2000_decode(encoded)
@@ -1076,27 +1290,86 @@ def process_single_image(image_info: dict, results_dir: str,
         metrics['quant_step'] = step
         metrics['method'] = 'JPEG2000'
         j2k_rows.append(metrics)
+        j2k_decoded[step] = (decoded, metrics['psnr'])
 
         if save_reconstructed:
-            save_path = os.path.join(results_dir, f"{image_info['flat_name']}_j2k_qs{step}.png")
-            save_reconstructed_image(decoded, save_path)
+            save_reconstructed_image(decoded, os.path.join(results_dir, f"{flat}_j2k_qs{step}.png"), ycbcr_img=img_ycbcr)
+
+    # --- Intermediate visualizations ---
+    if save_intermediates:
+        # DWT subbands
+        padded = pad_image(img_gray, 2 ** wavelet_levels)
+        shifted = padded - 128.0
+        coeff_list = multilevel_dwt_2d(shifted, wavelet_levels)
+        visualize_dwt_subbands(coeff_list, title=flat,
+                               save_path=os.path.join(results_dir, f"{flat}_dwt_subbands.png"), show=False)
+
+        # DCT heatmap (at quality=50 or middle quality)
+        mid_q = quality_factors[len(quality_factors) // 2] if quality_factors else 50
+        visualize_dct_heatmap(img_gray, quality=mid_q,
+                              save_path=os.path.join(results_dir, f"{flat}_dct_heatmap.png"), show=False)
+
+        # Quantization matrix
+        visualize_quant_matrix(quality=mid_q,
+                               save_path=os.path.join(results_dir, f"{flat}_quant_matrix.png"), show=False)
+
+        # Error maps (mid-quality for each method)
+        if jpeg_decoded:
+            mid_jpeg_q = mid_q if mid_q in jpeg_decoded else list(jpeg_decoded.keys())[len(jpeg_decoded)//2]
+            visualize_error_map(img_gray, jpeg_decoded[mid_jpeg_q][0],
+                                title=f'JPEG Q={mid_jpeg_q} - {flat}',
+                                save_path=os.path.join(results_dir, f"{flat}_error_jpeg_q{mid_jpeg_q}.png"), show=False)
+        if j2k_decoded:
+            mid_step = quant_steps[len(quant_steps) // 2] if quant_steps else 10
+            visualize_error_map(img_gray, j2k_decoded[mid_step][0],
+                                title=f'JPEG2000 QS={mid_step} - {flat}',
+                                save_path=os.path.join(results_dir, f"{flat}_error_j2k_qs{mid_step}.png"), show=False)
+
+        # Quality progression strips
+        if jpeg_decoded:
+            visualize_quality_progression(img_gray, jpeg_decoded, 'JPEG',
+                                          save_path=os.path.join(results_dir, f"{flat}_progression_jpeg.png"), show=False)
+        if j2k_decoded:
+            visualize_quality_progression(img_gray, j2k_decoded, 'JPEG2000',
+                                          save_path=os.path.join(results_dir, f"{flat}_progression_j2k.png"), show=False)
 
     df = pd.DataFrame(jpeg_rows + j2k_rows)
-    df['image'] = image_info['flat_name']
+    df['image'] = flat
     df['dataset'] = image_info['dataset']
     df['dataset_group'] = image_info['dataset_group']
     return df
+
+
+def _process_worker(args):
+    """Top-level worker function for multiprocessing (must be picklable)."""
+    info, results_dir, quality_factors, quant_steps, wavelet_levels, save_reconstructed, save_intermediates = args
+    return process_single_image(
+        info, results_dir,
+        quality_factors=quality_factors,
+        quant_steps=quant_steps,
+        wavelet_levels=wavelet_levels,
+        save_reconstructed=save_reconstructed,
+        save_intermediates=save_intermediates,
+    )
 
 
 def run_batch_experiment(data_dir: str, results_dir: str,
                          quality_factors: list = QUALITY_FACTORS,
                          quant_steps: list = None,
                          wavelet_levels: int = 3,
-                         save_reconstructed: bool = True) -> pd.DataFrame:
+                         save_reconstructed: bool = True,
+                         save_intermediates: bool = True,
+                         max_workers: int = None) -> pd.DataFrame:
     """
     Scan data_dir for images, run JPEG + JPEG2000 on each, return master DataFrame.
-    Saves reconstructed images and prints progress.
+
+    Uses multiprocessing to process images in parallel.
+    - max_workers: number of parallel processes (default: CPU count).
+    - save_intermediates: True = all images, 'sample' = first image per dataset group only,
+      False = none. Use 'sample' for large datasets to avoid generating thousands of plots.
     """
+    import multiprocessing
+
     os.makedirs(results_dir, exist_ok=True)
     image_list = scan_images(data_dir)
 
@@ -1104,29 +1377,71 @@ def run_batch_experiment(data_dir: str, results_dir: str,
         print(f"No images found in {data_dir}")
         return pd.DataFrame()
 
-    print(f"Found {len(image_list)} images in {data_dir}")
+    if max_workers is None:
+        max_workers = min(multiprocessing.cpu_count(), len(image_list))
+
+    # Determine which images get intermediates
+    if save_intermediates == 'sample':
+        # Only first image per dataset_group gets intermediates
+        sample_groups = set()
+        sample_names = set()
+        for info in image_list:
+            if info['dataset_group'] not in sample_groups:
+                sample_groups.add(info['dataset_group'])
+                sample_names.add(info['flat_name'])
+    elif save_intermediates:
+        sample_names = {info['flat_name'] for info in image_list}
+    else:
+        sample_names = set()
+
+    n = len(image_list)
+    print(f"Found {n} images in {data_dir}")
+    print(f"Using {max_workers} workers, intermediates for {len(sample_names)} images")
+
+    # Build worker args
+    worker_args = []
+    for info in image_list:
+        do_intermediates = info['flat_name'] in sample_names
+        worker_args.append((
+            info, results_dir, quality_factors, quant_steps,
+            wavelet_levels, save_reconstructed, do_intermediates,
+        ))
+
     all_results = []
 
-    for i, info in enumerate(image_list, 1):
-        print(f"  Processing {i}/{len(image_list)}: {info['flat_name']}")
-        df = process_single_image(
-            info, results_dir,
-            quality_factors=quality_factors,
-            quant_steps=quant_steps,
-            wavelet_levels=wavelet_levels,
-            save_reconstructed=save_reconstructed,
-        )
-        all_results.append(df)
+    if max_workers <= 1:
+        # Sequential fallback
+        for i, args in enumerate(worker_args, 1):
+            print(f"  Processing {i}/{n}: {args[0]['flat_name']}")
+            df = _process_worker(args)
+            all_results.append(df)
+    else:
+        # Parallel processing
+        completed = 0
+        with ProcessPoolExecutor(max_workers=max_workers) as executor:
+            futures = {executor.submit(_process_worker, args): args[0]['flat_name'] for args in worker_args}
+            for future in as_completed(futures):
+                completed += 1
+                name = futures[future]
+                try:
+                    df = future.result()
+                    all_results.append(df)
+                    if completed % max(1, n // 20) == 0 or completed == n:
+                        print(f"  Progress: {completed}/{n} ({100*completed//n}%)")
+                except Exception as e:
+                    print(f"  ERROR processing {name}: {e}")
 
     master_df = pd.concat(all_results, ignore_index=True)
     print(f"Done. {len(master_df)} total result rows.")
     return master_df
 
 
-def _style_sheet(ws, header_fill, header_font, thin_border):
-    """Apply standard formatting to a worksheet."""
-    from openpyxl.styles import Alignment
+def _style_sheet(ws, header_fill, header_font, thin_border, zebra=True):
+    """Apply standard formatting to a worksheet with zebra striping."""
+    from openpyxl.styles import Alignment, PatternFill
     from openpyxl.utils import get_column_letter
+
+    zebra_fill = PatternFill(start_color='F2F2F2', end_color='F2F2F2', fill_type='solid')
 
     for cell in ws[1]:
         cell.fill = header_fill
@@ -1141,40 +1456,71 @@ def _style_sheet(ws, header_fill, header_font, thin_border):
             if cell.row > 1:
                 cell.alignment = Alignment(horizontal='center')
                 cell.border = thin_border
+                if zebra and cell.row % 2 == 0 and not cell.fill.start_color.rgb or cell.fill.start_color.rgb == '00000000':
+                    cell.fill = zebra_fill
         ws.column_dimensions[get_column_letter(col_idx)].width = min(max_len + 4, 35)
 
     ws.freeze_panes = 'A2'
 
 
-def export_results_to_excel(df: pd.DataFrame, output_path: str):
-    """
-    Write results to a formatted Excel workbook with 5 sheets:
-      1. Dashboard - JPEG vs JPEG2000 side-by-side comparison per dataset group
-      2. Per Dataset - detailed comparison for each dataset
-      3. JPEG Detail - PSNR and compression ratio across quality factors per image
-      4. JPEG2000 Detail - same across quantization steps per image
-      5. Raw Data - full DataFrame for reference
-    """
-    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side, numbers
-    from openpyxl.utils import get_column_letter
+def _color_gradient_col(ws, col_idx, higher_is_better=True):
+    """Apply red-to-green gradient on a numeric column."""
+    from openpyxl.styles import PatternFill
+    vals = []
+    for r in range(2, ws.max_row + 1):
+        v = ws.cell(row=r, column=col_idx).value
+        if isinstance(v, (int, float)):
+            vals.append(v)
+    if not vals or max(vals) - min(vals) < 1e-10:
+        return
+    vmin, vmax = min(vals), max(vals)
+    for r in range(2, ws.max_row + 1):
+        v = ws.cell(row=r, column=col_idx).value
+        if isinstance(v, (int, float)):
+            ratio = (v - vmin) / (vmax - vmin)
+            if not higher_is_better:
+                ratio = 1 - ratio
+            # Green (good) to red (bad)
+            red = int(220 * (1 - ratio) + 30)
+            green = int(180 * ratio + 40)
+            color = f'{red:02X}{green:02X}50'
+            ws.cell(row=r, column=col_idx).fill = PatternFill(start_color=color, end_color=color, fill_type='solid')
 
-    header_fill = PatternFill(start_color='4472C4', end_color='4472C4', fill_type='solid')
+
+def export_results_to_excel(df: pd.DataFrame, output_path: str, results_dir: str = None):
+    """
+    Write results to a formatted Excel workbook with 7 sheets:
+      1. Dashboard - JPEG vs JPEG2000 comparison with bar charts
+      2. Per Dataset - detailed per-dataset comparison
+      3. JPEG Analysis - pivot tables + line chart
+      4. JPEG2000 Analysis - pivot tables + line chart
+      5. Intermediate Results - embedded pipeline visualization images
+      6. Method Comparison - side-by-side metrics with % difference
+      7. Raw Data - full DataFrame
+    """
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+    from openpyxl.chart import BarChart, LineChart, Reference
+    from openpyxl.drawing.image import Image as XlImage
+
+    header_fill = PatternFill(start_color='1F4E79', end_color='1F4E79', fill_type='solid')
     header_font = Font(bold=True, color='FFFFFF', size=11)
+    subheader_fill = PatternFill(start_color='D6E4F0', end_color='D6E4F0', fill_type='solid')
+    subheader_font = Font(bold=True, color='1F4E79', size=11)
     thin_border = Border(bottom=Side(style='thin', color='B4C6E7'))
     green_fill = PatternFill(start_color='C6EFCE', end_color='C6EFCE', fill_type='solid')
     green_font = Font(color='006100', bold=True)
-    red_fill = PatternFill(start_color='FFC7CE', end_color='FFC7CE', fill_type='solid')
-    red_font = Font(color='9C0006')
-    section_font = Font(bold=True, size=12, color='1F4E79')
-    bold_font = Font(bold=True)
+    section_font = Font(bold=True, size=13, color='1F4E79')
 
     metrics = ['psnr', 'mse', 'compression_ratio', 'bpp']
-    # For each metric: True means higher is better
     higher_better = {'psnr': True, 'mse': False, 'compression_ratio': True, 'bpp': False}
-    metric_labels = {'psnr': 'PSNR (dB)', 'mse': 'MSE', 'compression_ratio': 'Compression Ratio', 'bpp': 'BPP'}
+    metric_labels = {'psnr': 'PSNR (dB)', 'mse': 'MSE', 'compression_ratio': 'Comp. Ratio', 'bpp': 'BPP'}
 
     with pd.ExcelWriter(output_path, engine='openpyxl') as writer:
-        # ====== Sheet 1: Dashboard ======
+
+        # ================================================================
+        # Sheet 1: Dashboard
+        # ================================================================
         groups = sorted(df['dataset_group'].unique())
         dash_rows = []
         for group in groups:
@@ -1183,9 +1529,8 @@ def export_results_to_excel(df: pd.DataFrame, output_path: str):
             for m in metrics:
                 jpeg_val = gdf.loc[gdf['method'] == 'JPEG', m].mean()
                 j2k_val = gdf.loc[gdf['method'] == 'JPEG2000', m].mean()
-                row[f'JPEG {metric_labels[m]}'] = round(jpeg_val, 3) if not np.isnan(jpeg_val) else '-'
-                row[f'J2K {metric_labels[m]}'] = round(j2k_val, 3) if not np.isnan(j2k_val) else '-'
-                # Determine winner
+                row[f'JPEG {metric_labels[m]}'] = round(jpeg_val, 2)
+                row[f'J2K {metric_labels[m]}'] = round(j2k_val, 2)
                 if not np.isnan(jpeg_val) and not np.isnan(j2k_val):
                     if higher_better[m]:
                         row[f'{metric_labels[m]} Winner'] = 'JPEG' if jpeg_val > j2k_val else 'JPEG2000'
@@ -1195,16 +1540,37 @@ def export_results_to_excel(df: pd.DataFrame, output_path: str):
                     row[f'{metric_labels[m]} Winner'] = '-'
             dash_rows.append(row)
 
+        # Overall winner row
+        overall = {'Dataset Group': 'OVERALL', 'Images': df['image'].nunique()}
+        for m in metrics:
+            jv = df.loc[df['method'] == 'JPEG', m].mean()
+            kv = df.loc[df['method'] == 'JPEG2000', m].mean()
+            overall[f'JPEG {metric_labels[m]}'] = round(jv, 2)
+            overall[f'J2K {metric_labels[m]}'] = round(kv, 2)
+            if higher_better[m]:
+                overall[f'{metric_labels[m]} Winner'] = 'JPEG' if jv > kv else 'JPEG2000'
+            else:
+                overall[f'{metric_labels[m]} Winner'] = 'JPEG' if jv < kv else 'JPEG2000'
+        dash_rows.append(overall)
+
         dash_df = pd.DataFrame(dash_rows)
         dash_df.to_excel(writer, sheet_name='Dashboard', index=False)
         ws = writer.book['Dashboard']
         _style_sheet(ws, header_fill, header_font, thin_border)
 
+        # Style OVERALL row
+        last_row = ws.max_row
+        for col in range(1, ws.max_column + 1):
+            cell = ws.cell(row=last_row, column=col)
+            cell.font = Font(bold=True, size=11)
+            cell.fill = PatternFill(start_color='E2EFDA', end_color='E2EFDA', fill_type='solid')
+
         # Color-code winner columns
-        for col_idx, col_cells in enumerate(ws.iter_cols(min_row=2, max_row=ws.max_row), 1):
-            header_val = ws.cell(row=1, column=col_idx).value
-            if header_val and 'Winner' in str(header_val):
-                for cell in col_cells:
+        for col_idx in range(1, ws.max_column + 1):
+            hdr = ws.cell(row=1, column=col_idx).value
+            if hdr and 'Winner' in str(hdr):
+                for r in range(2, ws.max_row + 1):
+                    cell = ws.cell(row=r, column=col_idx)
                     if cell.value == 'JPEG':
                         cell.fill = PatternFill(start_color='D6E4F0', end_color='D6E4F0', fill_type='solid')
                         cell.font = Font(bold=True, color='2E5090')
@@ -1212,7 +1578,64 @@ def export_results_to_excel(df: pd.DataFrame, output_path: str):
                         cell.fill = green_fill
                         cell.font = green_font
 
-        # ====== Sheet 2: Per Dataset ======
+        # Bar chart: PSNR comparison
+        if len(groups) > 0:
+            # Build a small data table for the chart (below the main table)
+            chart_start = ws.max_row + 3
+            ws.cell(row=chart_start, column=1, value='Group').font = subheader_font
+            ws.cell(row=chart_start, column=2, value='JPEG PSNR').font = subheader_font
+            ws.cell(row=chart_start, column=3, value='J2K PSNR').font = subheader_font
+            ws.cell(row=chart_start, column=4, value='JPEG CR').font = subheader_font
+            ws.cell(row=chart_start, column=5, value='J2K CR').font = subheader_font
+            for i, row_data in enumerate(dash_rows[:-1]):  # Skip OVERALL
+                r = chart_start + 1 + i
+                ws.cell(row=r, column=1, value=row_data['Dataset Group'])
+                ws.cell(row=r, column=2, value=row_data.get(f'JPEG {metric_labels["psnr"]}', 0))
+                ws.cell(row=r, column=3, value=row_data.get(f'J2K {metric_labels["psnr"]}', 0))
+                ws.cell(row=r, column=4, value=row_data.get(f'JPEG {metric_labels["compression_ratio"]}', 0))
+                ws.cell(row=r, column=5, value=row_data.get(f'J2K {metric_labels["compression_ratio"]}', 0))
+
+            chart_end = chart_start + len(groups)
+
+            # PSNR bar chart
+            chart1 = BarChart()
+            chart1.type = "col"
+            chart1.title = "PSNR Comparison (higher = better)"
+            chart1.y_axis.title = "PSNR (dB)"
+            chart1.x_axis.title = "Dataset Group"
+            chart1.style = 10
+            chart1.width = 20
+            chart1.height = 12
+            cats = Reference(ws, min_col=1, min_row=chart_start+1, max_row=chart_end)
+            s1 = Reference(ws, min_col=2, min_row=chart_start, max_row=chart_end)
+            s2 = Reference(ws, min_col=3, min_row=chart_start, max_row=chart_end)
+            chart1.add_data(s1, titles_from_data=True)
+            chart1.add_data(s2, titles_from_data=True)
+            chart1.set_categories(cats)
+            chart1.series[0].graphicalProperties.solidFill = "4472C4"
+            chart1.series[1].graphicalProperties.solidFill = "70AD47"
+            ws.add_chart(chart1, f"A{chart_end + 2}")
+
+            # Compression ratio bar chart
+            chart2 = BarChart()
+            chart2.type = "col"
+            chart2.title = "Compression Ratio (higher = better)"
+            chart2.y_axis.title = "Compression Ratio"
+            chart2.style = 10
+            chart2.width = 20
+            chart2.height = 12
+            s3 = Reference(ws, min_col=4, min_row=chart_start, max_row=chart_end)
+            s4 = Reference(ws, min_col=5, min_row=chart_start, max_row=chart_end)
+            chart2.add_data(s3, titles_from_data=True)
+            chart2.add_data(s4, titles_from_data=True)
+            chart2.set_categories(cats)
+            chart2.series[0].graphicalProperties.solidFill = "4472C4"
+            chart2.series[1].graphicalProperties.solidFill = "70AD47"
+            ws.add_chart(chart2, f"G{chart_end + 2}")
+
+        # ================================================================
+        # Sheet 2: Per Dataset
+        # ================================================================
         datasets = sorted(df['dataset'].unique())
         ds_rows = []
         for ds in datasets:
@@ -1222,8 +1645,8 @@ def export_results_to_excel(df: pd.DataFrame, output_path: str):
             for m in metrics:
                 jpeg_val = ddf.loc[ddf['method'] == 'JPEG', m].mean()
                 j2k_val = ddf.loc[ddf['method'] == 'JPEG2000', m].mean()
-                row[f'JPEG {metric_labels[m]}'] = round(jpeg_val, 3)
-                row[f'J2K {metric_labels[m]}'] = round(j2k_val, 3)
+                row[f'JPEG {metric_labels[m]}'] = round(jpeg_val, 2)
+                row[f'J2K {metric_labels[m]}'] = round(j2k_val, 2)
             ds_rows.append(row)
 
         ds_df = pd.DataFrame(ds_rows)
@@ -1231,11 +1654,10 @@ def export_results_to_excel(df: pd.DataFrame, output_path: str):
         ws = writer.book['Per Dataset']
         _style_sheet(ws, header_fill, header_font, thin_border)
 
-        # Bold the better value in each JPEG vs J2K pair
+        # Highlight winning values
         for row_idx in range(2, ws.max_row + 1):
             for m in metrics:
-                jpeg_col = None
-                j2k_col = None
+                jpeg_col = j2k_col = None
                 for col_idx in range(1, ws.max_column + 1):
                     hdr = ws.cell(row=1, column=col_idx).value
                     if hdr == f'JPEG {metric_labels[m]}':
@@ -1246,103 +1668,304 @@ def export_results_to_excel(df: pd.DataFrame, output_path: str):
                     jv = ws.cell(row=row_idx, column=jpeg_col).value
                     kv = ws.cell(row=row_idx, column=j2k_col).value
                     if isinstance(jv, (int, float)) and isinstance(kv, (int, float)):
-                        if higher_better[m]:
-                            winner_col = jpeg_col if jv > kv else j2k_col
-                        else:
-                            winner_col = jpeg_col if jv < kv else j2k_col
+                        winner_col = (jpeg_col if jv > kv else j2k_col) if higher_better[m] else (jpeg_col if jv < kv else j2k_col)
                         ws.cell(row=row_idx, column=winner_col).fill = green_fill
                         ws.cell(row=row_idx, column=winner_col).font = green_font
 
-        # ====== Sheet 3: JPEG Detail ======
+        # Grouped bar chart for per-dataset PSNR
+        if len(datasets) > 0:
+            chart_start = ws.max_row + 3
+            ws.cell(row=chart_start, column=1, value='Dataset').font = subheader_font
+            ws.cell(row=chart_start, column=2, value='JPEG PSNR').font = subheader_font
+            ws.cell(row=chart_start, column=3, value='J2K PSNR').font = subheader_font
+            for i, row_data in enumerate(ds_rows):
+                r = chart_start + 1 + i
+                ws.cell(row=r, column=1, value=row_data['Dataset'])
+                ws.cell(row=r, column=2, value=row_data.get(f'JPEG {metric_labels["psnr"]}', 0))
+                ws.cell(row=r, column=3, value=row_data.get(f'J2K {metric_labels["psnr"]}', 0))
+            chart_end = chart_start + len(datasets)
+
+            chart = BarChart()
+            chart.type = "col"
+            chart.title = "PSNR by Dataset"
+            chart.y_axis.title = "PSNR (dB)"
+            chart.style = 10
+            chart.width = 22
+            chart.height = 12
+            cats = Reference(ws, min_col=1, min_row=chart_start+1, max_row=chart_end)
+            s1 = Reference(ws, min_col=2, min_row=chart_start, max_row=chart_end)
+            s2 = Reference(ws, min_col=3, min_row=chart_start, max_row=chart_end)
+            chart.add_data(s1, titles_from_data=True)
+            chart.add_data(s2, titles_from_data=True)
+            chart.set_categories(cats)
+            chart.series[0].graphicalProperties.solidFill = "4472C4"
+            chart.series[1].graphicalProperties.solidFill = "70AD47"
+            ws.add_chart(chart, f"A{chart_end + 2}")
+
+        # ================================================================
+        # Sheet 3: JPEG Analysis
+        # ================================================================
         jpeg_df = df[df['method'] == 'JPEG'].copy()
         if not jpeg_df.empty and 'quality' in jpeg_df.columns:
-            quality_vals = sorted(jpeg_df['quality'].dropna().unique())
-
-            # PSNR pivot
-            psnr_pivot = jpeg_df.pivot_table(index='image', columns='quality', values='psnr', aggfunc='mean')
+            psnr_pivot = jpeg_df.pivot_table(index='image', columns='quality', values='psnr', aggfunc='mean').round(2)
             psnr_pivot.columns = [f'Q{int(q)} PSNR' for q in psnr_pivot.columns]
-            psnr_pivot = psnr_pivot.round(2)
 
-            # Compression ratio pivot
-            cr_pivot = jpeg_df.pivot_table(index='image', columns='quality', values='compression_ratio', aggfunc='mean')
+            cr_pivot = jpeg_df.pivot_table(index='image', columns='quality', values='compression_ratio', aggfunc='mean').round(2)
             cr_pivot.columns = [f'Q{int(q)} CR' for q in cr_pivot.columns]
-            cr_pivot = cr_pivot.round(2)
 
-            # MSE pivot
-            mse_pivot = jpeg_df.pivot_table(index='image', columns='quality', values='mse', aggfunc='mean')
+            mse_pivot = jpeg_df.pivot_table(index='image', columns='quality', values='mse', aggfunc='mean').round(2)
             mse_pivot.columns = [f'Q{int(q)} MSE' for q in mse_pivot.columns]
-            mse_pivot = mse_pivot.round(2)
 
-            # Combine side by side
             jpeg_detail = pd.concat([psnr_pivot, cr_pivot, mse_pivot], axis=1)
             jpeg_detail.index.name = 'Image'
-            jpeg_detail.to_excel(writer, sheet_name='JPEG Detail')
-            ws = writer.book['JPEG Detail']
+            jpeg_detail.to_excel(writer, sheet_name='JPEG Analysis')
+            ws = writer.book['JPEG Analysis']
             _style_sheet(ws, header_fill, header_font, thin_border)
 
-            # Color gradient on PSNR columns (green = high)
-            psnr_cols = [i for i in range(1, ws.max_column + 1) if 'PSNR' in str(ws.cell(row=1, column=i).value or '')]
-            for col_idx in psnr_cols:
-                vals = []
-                for r in range(2, ws.max_row + 1):
-                    v = ws.cell(row=r, column=col_idx).value
-                    if isinstance(v, (int, float)):
-                        vals.append(v)
-                if vals:
-                    vmin, vmax = min(vals), max(vals)
-                    for r in range(2, ws.max_row + 1):
-                        v = ws.cell(row=r, column=col_idx).value
-                        if isinstance(v, (int, float)) and vmax > vmin:
-                            ratio = (v - vmin) / (vmax - vmin)
-                            # Interpolate from red (low) to green (high)
-                            red = int(255 * (1 - ratio))
-                            green = int(200 * ratio)
-                            color = f'{red:02X}{green:02X}50'
-                            ws.cell(row=r, column=col_idx).fill = PatternFill(start_color=color, end_color=color, fill_type='solid')
+            # Color gradients
+            for col_idx in range(1, ws.max_column + 1):
+                hdr = str(ws.cell(row=1, column=col_idx).value or '')
+                if 'PSNR' in hdr:
+                    _color_gradient_col(ws, col_idx, higher_is_better=True)
+                elif 'MSE' in hdr:
+                    _color_gradient_col(ws, col_idx, higher_is_better=False)
+                elif 'CR' in hdr:
+                    _color_gradient_col(ws, col_idx, higher_is_better=True)
 
-        # ====== Sheet 4: JPEG2000 Detail ======
+            # Line chart: PSNR vs Quality Factor
+            quality_vals = sorted(jpeg_df['quality'].dropna().unique())
+            images = sorted(jpeg_df['image'].unique())
+            chart_start = ws.max_row + 3
+            ws.cell(row=chart_start, column=1, value='Quality').font = subheader_font
+            for j, img in enumerate(images):
+                ws.cell(row=chart_start, column=j+2, value=img).font = subheader_font
+            for i, q in enumerate(quality_vals):
+                r = chart_start + 1 + i
+                ws.cell(row=r, column=1, value=int(q))
+                for j, img in enumerate(images):
+                    val = jpeg_df.loc[(jpeg_df['image'] == img) & (jpeg_df['quality'] == q), 'psnr']
+                    ws.cell(row=r, column=j+2, value=round(val.values[0], 2) if len(val) > 0 else None)
+            chart_end = chart_start + len(quality_vals)
+
+            chart = LineChart()
+            chart.title = "JPEG: PSNR vs Quality Factor"
+            chart.y_axis.title = "PSNR (dB)"
+            chart.x_axis.title = "Quality Factor"
+            chart.style = 10
+            chart.width = 22
+            chart.height = 14
+            cats = Reference(ws, min_col=1, min_row=chart_start+1, max_row=chart_end)
+            for j in range(len(images)):
+                data = Reference(ws, min_col=j+2, min_row=chart_start, max_row=chart_end)
+                chart.add_data(data, titles_from_data=True)
+            chart.set_categories(cats)
+            ws.add_chart(chart, f"A{chart_end + 2}")
+
+        # ================================================================
+        # Sheet 4: JPEG2000 Analysis
+        # ================================================================
         j2k_df = df[df['method'] == 'JPEG2000'].copy()
         if not j2k_df.empty and 'quant_step' in j2k_df.columns:
-            quant_vals = sorted(j2k_df['quant_step'].dropna().unique())
-
-            psnr_pivot = j2k_df.pivot_table(index='image', columns='quant_step', values='psnr', aggfunc='mean')
+            psnr_pivot = j2k_df.pivot_table(index='image', columns='quant_step', values='psnr', aggfunc='mean').round(2)
             psnr_pivot.columns = [f'QS{int(q)} PSNR' for q in psnr_pivot.columns]
-            psnr_pivot = psnr_pivot.round(2)
 
-            cr_pivot = j2k_df.pivot_table(index='image', columns='quant_step', values='compression_ratio', aggfunc='mean')
+            cr_pivot = j2k_df.pivot_table(index='image', columns='quant_step', values='compression_ratio', aggfunc='mean').round(2)
             cr_pivot.columns = [f'QS{int(q)} CR' for q in cr_pivot.columns]
-            cr_pivot = cr_pivot.round(2)
 
-            mse_pivot = j2k_df.pivot_table(index='image', columns='quant_step', values='mse', aggfunc='mean')
+            mse_pivot = j2k_df.pivot_table(index='image', columns='quant_step', values='mse', aggfunc='mean').round(2)
             mse_pivot.columns = [f'QS{int(q)} MSE' for q in mse_pivot.columns]
-            mse_pivot = mse_pivot.round(2)
 
             j2k_detail = pd.concat([psnr_pivot, cr_pivot, mse_pivot], axis=1)
             j2k_detail.index.name = 'Image'
-            j2k_detail.to_excel(writer, sheet_name='JPEG2000 Detail')
-            ws = writer.book['JPEG2000 Detail']
+            j2k_detail.to_excel(writer, sheet_name='JPEG2000 Analysis')
+            ws = writer.book['JPEG2000 Analysis']
             _style_sheet(ws, header_fill, header_font, thin_border)
 
-            # Color gradient on PSNR columns
-            psnr_cols = [i for i in range(1, ws.max_column + 1) if 'PSNR' in str(ws.cell(row=1, column=i).value or '')]
-            for col_idx in psnr_cols:
-                vals = []
-                for r in range(2, ws.max_row + 1):
-                    v = ws.cell(row=r, column=col_idx).value
-                    if isinstance(v, (int, float)):
-                        vals.append(v)
-                if vals:
-                    vmin, vmax = min(vals), max(vals)
-                    for r in range(2, ws.max_row + 1):
-                        v = ws.cell(row=r, column=col_idx).value
-                        if isinstance(v, (int, float)) and vmax > vmin:
-                            ratio = (v - vmin) / (vmax - vmin)
-                            red = int(255 * (1 - ratio))
-                            green = int(200 * ratio)
-                            color = f'{red:02X}{green:02X}50'
-                            ws.cell(row=r, column=col_idx).fill = PatternFill(start_color=color, end_color=color, fill_type='solid')
+            for col_idx in range(1, ws.max_column + 1):
+                hdr = str(ws.cell(row=1, column=col_idx).value or '')
+                if 'PSNR' in hdr:
+                    _color_gradient_col(ws, col_idx, higher_is_better=True)
+                elif 'MSE' in hdr:
+                    _color_gradient_col(ws, col_idx, higher_is_better=False)
+                elif 'CR' in hdr:
+                    _color_gradient_col(ws, col_idx, higher_is_better=True)
 
-        # ====== Sheet 5: Raw Data ======
+            # Line chart: PSNR vs Quant Step
+            quant_vals = sorted(j2k_df['quant_step'].dropna().unique())
+            images = sorted(j2k_df['image'].unique())
+            chart_start = ws.max_row + 3
+            ws.cell(row=chart_start, column=1, value='Quant Step').font = subheader_font
+            for j, img in enumerate(images):
+                ws.cell(row=chart_start, column=j+2, value=img).font = subheader_font
+            for i, qs in enumerate(quant_vals):
+                r = chart_start + 1 + i
+                ws.cell(row=r, column=1, value=int(qs))
+                for j, img in enumerate(images):
+                    val = j2k_df.loc[(j2k_df['image'] == img) & (j2k_df['quant_step'] == qs), 'psnr']
+                    ws.cell(row=r, column=j+2, value=round(val.values[0], 2) if len(val) > 0 else None)
+            chart_end = chart_start + len(quant_vals)
+
+            chart = LineChart()
+            chart.title = "JPEG2000: PSNR vs Quantization Step"
+            chart.y_axis.title = "PSNR (dB)"
+            chart.x_axis.title = "Quantization Step"
+            chart.style = 10
+            chart.width = 22
+            chart.height = 14
+            cats = Reference(ws, min_col=1, min_row=chart_start+1, max_row=chart_end)
+            for j in range(len(images)):
+                data = Reference(ws, min_col=j+2, min_row=chart_start, max_row=chart_end)
+                chart.add_data(data, titles_from_data=True)
+            chart.set_categories(cats)
+            ws.add_chart(chart, f"A{chart_end + 2}")
+
+        # ================================================================
+        # Sheet 5: Intermediate Results (embedded images)
+        # ================================================================
+        if results_dir:
+            ws = writer.book.create_sheet('Intermediate Results')
+
+            # Pick sample images: first image from each dataset_group, max 3
+            sample_images = []
+            seen_groups = set()
+            all_images = sorted(df['image'].unique())
+            for img_name in all_images:
+                grp = df.loc[df['image'] == img_name, 'dataset_group'].iloc[0]
+                if grp not in seen_groups:
+                    sample_images.append(img_name)
+                    seen_groups.add(grp)
+                if len(sample_images) >= 3:
+                    break
+
+            current_row = 1
+            viz_types = [
+                ('DWT Subbands', '_dwt_subbands.png'),
+                ('DCT Heatmap', '_dct_heatmap.png'),
+                ('Quant Matrix', '_quant_matrix.png'),
+                ('JPEG Error Map', '_error_jpeg_q50.png'),
+                ('J2K Error Map', '_error_j2k_qs10.png'),
+                ('JPEG Progression', '_progression_jpeg.png'),
+                ('J2K Progression', '_progression_j2k.png'),
+            ]
+
+            for img_name in sample_images:
+                # Section title
+                ws.cell(row=current_row, column=1, value=f'Image: {img_name}')
+                ws.cell(row=current_row, column=1).font = section_font
+                ws.merge_cells(start_row=current_row, start_column=1, end_row=current_row, end_column=8)
+                current_row += 1
+
+                for viz_label, suffix in viz_types:
+                    img_path = os.path.join(results_dir, f"{img_name}{suffix}")
+                    if os.path.exists(img_path):
+                        ws.cell(row=current_row, column=1, value=viz_label)
+                        ws.cell(row=current_row, column=1).font = subheader_font
+                        current_row += 1
+                        try:
+                            xl_img = XlImage(img_path)
+                            # Scale to reasonable size
+                            xl_img.width = min(xl_img.width, 800)
+                            xl_img.height = min(xl_img.height, 400)
+                            ws.add_image(xl_img, f'A{current_row}')
+                            # Estimate rows needed for image height
+                            rows_needed = max(int(xl_img.height / 15), 5)
+                            current_row += rows_needed + 1
+                        except Exception:
+                            current_row += 1
+
+                current_row += 2  # Gap between images
+
+            # Set column A wider
+            ws.column_dimensions['A'].width = 25
+
+        # ================================================================
+        # Sheet 6: Method Comparison
+        # ================================================================
+        comp_metrics = ['psnr', 'mse', 'snr', 'compression_ratio', 'bpp', 'entropy_reconstructed', 'redundancy']
+        comp_labels = {
+            'psnr': 'PSNR (dB)', 'mse': 'MSE', 'snr': 'SNR (dB)',
+            'compression_ratio': 'Compression Ratio', 'bpp': 'Bits Per Pixel',
+            'entropy_reconstructed': 'Entropy (Recon)', 'redundancy': 'Redundancy'
+        }
+        comp_higher = {'psnr': True, 'mse': False, 'snr': True, 'compression_ratio': True,
+                       'bpp': False, 'entropy_reconstructed': False, 'redundancy': False}
+
+        comp_rows = []
+        for m in comp_metrics:
+            if m not in df.columns:
+                continue
+            jpeg_mean = df.loc[df['method'] == 'JPEG', m].mean()
+            j2k_mean = df.loc[df['method'] == 'JPEG2000', m].mean()
+            diff = j2k_mean - jpeg_mean
+            pct = (diff / abs(jpeg_mean) * 100) if abs(jpeg_mean) > 1e-10 else 0
+            if comp_higher.get(m, True):
+                better = 'JPEG2000' if j2k_mean > jpeg_mean else 'JPEG'
+            else:
+                better = 'JPEG2000' if j2k_mean < jpeg_mean else 'JPEG'
+            comp_rows.append({
+                'Metric': comp_labels.get(m, m),
+                'JPEG (avg)': round(jpeg_mean, 3),
+                'JPEG2000 (avg)': round(j2k_mean, 3),
+                'Difference': round(diff, 3),
+                '% Change': round(pct, 1),
+                'Better Method': better,
+            })
+
+        comp_df = pd.DataFrame(comp_rows)
+        comp_df.to_excel(writer, sheet_name='Method Comparison', index=False)
+        ws = writer.book['Method Comparison']
+        _style_sheet(ws, header_fill, header_font, thin_border)
+
+        # Color the "Better Method" column
+        for r in range(2, ws.max_row + 1):
+            better_col = None
+            for c in range(1, ws.max_column + 1):
+                if ws.cell(row=1, column=c).value == 'Better Method':
+                    better_col = c
+                    break
+            if better_col:
+                cell = ws.cell(row=r, column=better_col)
+                if cell.value == 'JPEG':
+                    cell.fill = PatternFill(start_color='D6E4F0', end_color='D6E4F0', fill_type='solid')
+                    cell.font = Font(bold=True, color='2E5090')
+                elif cell.value == 'JPEG2000':
+                    cell.fill = green_fill
+                    cell.font = green_font
+
+        # Bar chart comparing methods across metrics
+        chart_start = ws.max_row + 3
+        ws.cell(row=chart_start, column=1, value='Metric').font = subheader_font
+        ws.cell(row=chart_start, column=2, value='JPEG').font = subheader_font
+        ws.cell(row=chart_start, column=3, value='JPEG2000').font = subheader_font
+        # Only chart PSNR, SNR, CR (similar scale-ish metrics)
+        chart_metrics = [r for r in comp_rows if r['Metric'] in ['PSNR (dB)', 'SNR (dB)', 'Compression Ratio']]
+        for i, row_data in enumerate(chart_metrics):
+            r = chart_start + 1 + i
+            ws.cell(row=r, column=1, value=row_data['Metric'])
+            ws.cell(row=r, column=2, value=row_data['JPEG (avg)'])
+            ws.cell(row=r, column=3, value=row_data['JPEG2000 (avg)'])
+        chart_end = chart_start + len(chart_metrics)
+
+        if chart_metrics:
+            chart = BarChart()
+            chart.type = "col"
+            chart.title = "Method Comparison: Key Metrics"
+            chart.style = 10
+            chart.width = 20
+            chart.height = 12
+            cats = Reference(ws, min_col=1, min_row=chart_start+1, max_row=chart_end)
+            s1 = Reference(ws, min_col=2, min_row=chart_start, max_row=chart_end)
+            s2 = Reference(ws, min_col=3, min_row=chart_start, max_row=chart_end)
+            chart.add_data(s1, titles_from_data=True)
+            chart.add_data(s2, titles_from_data=True)
+            chart.set_categories(cats)
+            chart.series[0].graphicalProperties.solidFill = "4472C4"
+            chart.series[1].graphicalProperties.solidFill = "70AD47"
+            ws.add_chart(chart, f"A{chart_end + 2}")
+
+        # ================================================================
+        # Sheet 7: Raw Data
+        # ================================================================
         df.round(3).to_excel(writer, sheet_name='Raw Data', index=False)
         ws = writer.book['Raw Data']
         _style_sheet(ws, header_fill, header_font, thin_border)
